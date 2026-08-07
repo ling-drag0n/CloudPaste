@@ -135,31 +135,35 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           echo "检查并创建 D1 数据库..."
-          DATABASE_LIST=$(npx wrangler d1 list --json 2>/dev/null || echo "[]")
-          EXISTING_DB=$(echo "$DATABASE_LIST" | jq -r '.[] | select(.name=="cloudpaste-db") | .uuid')
+          API_BASE="https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/d1/database"
 
-          if [ -n "$EXISTING_DB" ]; then
-            echo "✅ 找到现有 D1 数据库: $EXISTING_DB"
-            DATABASE_ID=$EXISTING_DB
+          # 使用 Cloudflare 官方 API（标准 JSON 响应），避免 wrangler CLI 输出被 banner/版本信息污染导致 jq 解析失败
+          LIST_RESP=$(curl -sS -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" "${API_BASE}?per_page=100")
+          if ! echo "$LIST_RESP" | jq -e '.success == true' >/dev/null 2>&1; then
+            echo "❌ 查询 D1 数据库列表失败（请检查 CLOUDFLARE_API_TOKEN 是否具有 D1:Edit 权限）："
+            echo "$LIST_RESP" | head -c 500
+            exit 1
+          fi
+
+          DATABASE_ID=$(echo "$LIST_RESP" | jq -r '.result[]? | select(.name=="cloudpaste-db") | .uuid // empty')
+
+          if [ -n "$DATABASE_ID" ]; then
+            echo "✅ 找到现有 D1 数据库: $DATABASE_ID"
           else
             echo "创建新的 D1 数据库..."
-            CREATE_OUTPUT=$(npx wrangler d1 create cloudpaste-db 2>&1)
+            CREATE_RESP=$(curl -sS -X POST \
+              -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+              -H "Content-Type: application/json" \
+              -d '{"name":"cloudpaste-db"}' \
+              "${API_BASE}")
+            DATABASE_ID=$(echo "$CREATE_RESP" | jq -r '.result.uuid // empty' 2>/dev/null)
 
-            if echo "$CREATE_OUTPUT" | grep -q "Successfully created DB"; then
-              DATABASE_ID=$(echo "$CREATE_OUTPUT" | grep -oP "database_id = \"\K[^\"]+")
-              if [ -z "$DATABASE_ID" ]; then
-                DATABASE_ID=$(echo "$CREATE_OUTPUT" | grep -oP "([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})")
-              fi
-              echo "✅ 数据库创建成功: $DATABASE_ID"
-            else
-              LIST_OUTPUT=$(npx wrangler d1 list --json 2>/dev/null || echo "[]")
-              DATABASE_ID=$(echo "$LIST_OUTPUT" | jq -r '.[] | select(.name=="cloudpaste-db") | .uuid')
-
-              if [ -z "$DATABASE_ID" ]; then
-                echo "❌ 无法创建或找到 D1 数据库"
-                exit 1
-              fi
+            if [ -z "$DATABASE_ID" ]; then
+              echo "❌ 创建 D1 数据库失败："
+              echo "$CREATE_RESP" | head -c 500
+              exit 1
             fi
+            echo "✅ 数据库创建成功: $DATABASE_ID"
           fi
 
           # 更新 wrangler.spa.toml 中的 database_id
