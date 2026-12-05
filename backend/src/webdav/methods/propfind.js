@@ -14,6 +14,7 @@ import { lockManager } from "../utils/LockManager.js";
 import { buildLockDiscoveryXML } from "../utils/lockUtils.js";
 import { WEBDAV_BASE_PATH } from "../auth/config/WebDAVConfig.js";
 import { getWebDAVMultiStatusHeaders } from "../utils/headerUtils.js";
+import { NotFoundError, AuthorizationError, ValidationError } from "../../http/errors.js";
 
 // 导入虚拟目录处理函数
 import { isVirtualPath, getVirtualDirectoryListing } from "../../storage/fs/utils/VirtualDirectory.js";
@@ -634,15 +635,7 @@ async function processPropfindRequest(path, requestInfo, userIdOrInfo, actualUse
 
     return await handleStoragePropfind(fileSystem, path, requestInfo, userIdOrInfo, actualUserType);
   } catch (error) {
-    console.error("处理PROPFIND请求失败:", error);
-
-    if (error.message && error.message.includes("权限")) {
-      return createErrorResponse(WEBDAV_BASE_PATH + path, 403, "权限不足");
-    } else if (error.message && error.message.includes("不存在")) {
-      return createErrorResponse(WEBDAV_BASE_PATH + path, 404, "资源不存在");
-    } else {
-      return createErrorResponse(WEBDAV_BASE_PATH + path, 500, "内部服务器错误");
-    }
+    return createPropfindErrorResponse(path, error);
   }
 }
 
@@ -693,6 +686,38 @@ async function handleVirtualDirectoryPropfind(mounts, path, basicPath, requestIn
 }
 
 /**
+ * 将 PROPFIND 处理中的错误映射为 WebDAV 语义的错误响应。
+ * 优先按错误类 / AppError 携带的 HTTP 状态精确映射（NotFoundError→404、权限→403、
+ * 参数校验类 ValidationError→400），错误未携带状态时按旧逻辑做消息子串兜底，其余→500。
+ * 此前仅按消息子串匹配，“目标不是目录”这类客户端侧校验错误会被误报成 500，
+ * rclone 等客户端将其当作服务器故障无限重试。
+ * @param {string} path - 请求路径（不含 /dav 前缀）
+ * @param {Error} error - 捕获到的错误
+ * @returns {Response} HTTP错误响应
+ */
+function createPropfindErrorResponse(path, error) {
+  console.error("处理PROPFIND请求失败:", error);
+
+  const message = String(error?.message || "");
+  const status = Number(error?.status);
+
+  let statusCode = 500;
+  let reason = "内部服务器错误";
+  if (error instanceof NotFoundError || status === 404 || message.includes("不存在")) {
+    statusCode = 404;
+    reason = "资源不存在";
+  } else if (error instanceof AuthorizationError || status === 403 || message.includes("权限")) {
+    statusCode = 403;
+    reason = "权限不足";
+  } else if (error instanceof ValidationError || status === 400) {
+    statusCode = 400;
+    reason = "请求无效";
+  }
+
+  return createErrorResponse(WEBDAV_BASE_PATH + path, statusCode, reason);
+}
+
+/**
  * 处理实际存储的PROPFIND请求
  * @param {Object} fileSystem - 文件系统实例
  * @param {string} path - 请求路径
@@ -701,14 +726,24 @@ async function handleVirtualDirectoryPropfind(mounts, path, basicPath, requestIn
  * @param {string} actualUserType - 实际用户类型
  * @returns {Response} HTTP响应
  */
-async function handleStoragePropfind(fileSystem, path, requestInfo, userIdOrInfo, actualUserType) {
+export async function handleStoragePropfind(fileSystem, path, requestInfo, userIdOrInfo, actualUserType) {
   try {
     let result;
 
-    if (requestInfo.depth === "0") {
-      // 只获取当前资源信息
-      try {
-        const fileInfo = await fileSystem.getFileInfo(path, userIdOrInfo, actualUserType);
+    if (requestInfo.depth === "0" || requestInfo.depth === "1") {
+      // depth=0：只获取当前资源信息。
+      // depth=1：RFC 4918 §9.1 —— 对非集合资源（文件）Depth 头应被忽略，语义等同 depth=0。
+      //   必须先判定资源类型再决定调用哪个接口：各存储驱动对“用列目录接口访问文件路径”
+      //   会抛“目标不是目录”（ValidationError）/ ENOTDIR 之类的校验错误，若直接
+      //   listDirectory 会被映射成 500，客户端误判为服务器故障无限重试
+      //   （fnOS 上传在写入正文前会先 PUT 0 字节占位文件并立即 PROPFIND Depth:1
+      //   校验，此前即卡死在这一步）。
+      const fileInfo = await fileSystem.getFileInfo(path, userIdOrInfo, actualUserType);
+      if (requestInfo.depth === "1" && fileInfo.isDirectory) {
+        // 目录：获取当前资源和直接子项
+        result = await fileSystem.listDirectory(path, userIdOrInfo, actualUserType);
+      } else {
+        // 文件（depth=0 或 depth=1）：仅返回该资源自身
         result = {
           path: path,
           isDirectory: fileInfo.isDirectory,
@@ -716,17 +751,8 @@ async function handleStoragePropfind(fileSystem, path, requestInfo, userIdOrInfo
           size: fileInfo.size,
           modified: fileInfo.modified,
           created: fileInfo.created,
-          items: [], // depth=0时不包含子项
+          items: [], // 不包含子项
         };
-      } catch (error) {
-        throw error;
-      }
-    } else if (requestInfo.depth === "1") {
-      // 获取当前资源和直接子项
-      try {
-        result = await fileSystem.listDirectory(path, userIdOrInfo, actualUserType);
-      } catch (error) {
-        throw error;
       }
     } else {
       // infinity深度 - 大多数服务器会拒绝此请求
@@ -782,14 +808,6 @@ async function handleStoragePropfind(fileSystem, path, requestInfo, userIdOrInfo
       headers: getWebDAVMultiStatusHeaders(),
     });
   } catch (error) {
-    console.error("处理存储PROPFIND失败:", error);
-
-    if (error.message && error.message.includes("权限")) {
-      return createErrorResponse(WEBDAV_BASE_PATH + path, 403, "权限不足");
-    } else if (error.message && error.message.includes("不存在")) {
-      return createErrorResponse(WEBDAV_BASE_PATH + path, 404, "资源不存在");
-    } else {
-      return createErrorResponse(WEBDAV_BASE_PATH + path, 500, "内部服务器错误");
-    }
+    return createPropfindErrorResponse(path, error);
   }
 }

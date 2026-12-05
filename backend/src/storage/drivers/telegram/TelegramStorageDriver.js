@@ -6,6 +6,7 @@
  *
  * - 本驱动当前不做“真实删除 Telegram 消息/文件”，只做索引层删除
  * - 大文件分片上传/断点续传在 Multipart 阶段（upload_sessions + upload_parts）
+ * - 0 字节文件不发送到 Telegram（Bot API 拒绝空附件），只落 size=0、parts=[] 的索引节点
  */
 
 import { ApiStatus, UserType } from "../../../constants/index.js";
@@ -25,6 +26,7 @@ import {
   copyItem as telegramCopyItem,
   deleteObjectByStoragePath as telegramDeleteObjectByStoragePath,
   getFileInfo as telegramGetFileInfo,
+  isEmptyManifest,
   normalizeApiBaseUrl,
   normalizePartList,
   renameItem as telegramRenameItem,
@@ -37,6 +39,7 @@ import {
 } from "./TelegramOperations.js";
 import { resolveOwner } from "../../fs/utils/OwnerResolver.js";
 import { smartWrapStreamWithByteSlice } from "../../streaming/ByteSliceStream.js";
+import { createWebStreamDescriptor } from "../../streaming/StreamDescriptorUtils.js";
 
 const VFS_STORAGE_PATH_PREFIX = "vfs:";
 // 直传限制（share/表单/非分片 FS 上传）
@@ -365,7 +368,9 @@ export class TelegramStorageDriver extends BaseDriver {
 
     const manifest = safeJsonParse(node.content_ref);
     const parts = normalizePartList(manifest);
-    if (!parts.length) {
+    // 空文件（parts 为显式空数组）没有任何 Telegram 分片，按 0 字节返回
+    const isEmptyFile = isEmptyManifest(manifest);
+    if (!parts.length && !isEmptyFile) {
       throw new DriverError("TELEGRAM 文件缺少可用的 manifest（content_ref）", {
         status: ApiStatus.INTERNAL_ERROR,
         code: "DRIVER_ERROR.TELEGRAM_MISSING_MANIFEST",
@@ -377,6 +382,16 @@ export class TelegramStorageDriver extends BaseDriver {
     const size = Number.isFinite(Number(node.size)) ? Number(node.size) : computedSize;
     const contentType = node.mime_type || "application/octet-stream";
     const lastModified = node.updated_at ? new Date(node.updated_at) : null;
+
+    // 空文件不回源 Telegram（没有可下载的 file_id），直接返回一个立即结束的流
+    if (isEmptyFile) {
+      return createWebStreamDescriptor({
+        openStream: async () => new ReadableStream({ start: (controller) => controller.close() }),
+        size: 0,
+        contentType,
+        lastModified,
+      });
+    }
 
     const orderedParts = parts.slice().sort((a, b) => a.partNo - b.partNo);
     const canComputeOffsets =
@@ -601,22 +616,28 @@ export class TelegramStorageDriver extends BaseDriver {
       });
     }
 
-    const sendRes = await this._sendDocument(blob, { filename, contentType });
+    // Telegram 不接受空附件（sendDocument 会返回 400 Bad Request: file must be non-empty）。
+    // 0 字节文件不产生任何 Telegram 消息，只落一个 size=0、parts=[] 的索引节点；
+    // 同一路径再次上传非空内容时，由 createOrUpdateFileNode 正常覆盖。
+    const isEmptyFile = blob.size === 0;
+    const sendRes = isEmptyFile ? null : await this._sendDocument(blob, { filename, contentType });
 
     const manifest = {
       kind: "telegram_manifest_v1",
       storage_type: this.type,
       target_chat_id: this.targetChatId,
-      parts: [
-        {
-          partNo: 1,
-          size: blob.size,
-          file_id: sendRes.fileId,
-          file_unique_id: sendRes.fileUniqueId || null,
-          message_id: sendRes.messageId,
-          chat_id: this.targetChatId,
-        },
-      ],
+      parts: isEmptyFile
+        ? []
+        : [
+            {
+              partNo: 1,
+              size: blob.size,
+              file_id: sendRes.fileId,
+              file_unique_id: sendRes.fileUniqueId || null,
+              message_id: sendRes.messageId,
+              chat_id: this.targetChatId,
+            },
+          ],
     };
 
     // 1) sendDocument 成功后，只允许重试“写索引”（vfs_nodes），不允许重试“再发一次消息”。
