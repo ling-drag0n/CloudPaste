@@ -15,7 +15,7 @@ import { UserType } from "../../src/constants/index.js";
 import { VfsNodesRepository } from "../../src/repositories/VfsNodesRepository.js";
 import { createUploadSessionRecord } from "../../src/utils/uploadSessions.js";
 import TelegramStorageDriver from "../../src/storage/drivers/telegram/TelegramStorageDriver.js";
-import { copyItem, renameItem } from "../../src/storage/drivers/telegram/TelegramOperations.js";
+import { buildBotFileUrl, copyItem, renameItem } from "../../src/storage/drivers/telegram/TelegramOperations.js";
 
 // 假 token / 假 chat id：仅用于拼接 URL 和索引归属，fetch 已被 mock，不会发起任何网络请求
 const FAKE_BOT_TOKEN = "123456789:FAKE-BOT-TOKEN-FOR-TESTS-ONLY";
@@ -52,7 +52,8 @@ function createFakeTelegramBotApi() {
     const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
     const method = String(init.method || "GET").toUpperCase();
     const apiPath = url.pathname.startsWith(botApiPrefix) ? url.pathname.slice(botApiPrefix.length) : null;
-    const filePath = url.pathname.startsWith(filePrefix) ? url.pathname.slice(filePrefix.length) : null;
+    // 与真实文件服务一致：按解码后的路径查找文件
+    const filePath = url.pathname.startsWith(filePrefix) ? decodeURIComponent(url.pathname.slice(filePrefix.length)) : null;
 
     if (apiPath === "sendDocument") {
       const document = init.body?.get?.("document");
@@ -66,7 +67,11 @@ function createFakeTelegramBotApi() {
 
       fileSeq += 1;
       const fileId = `file-${fileSeq}`;
-      files.set(fileId, { bytes: new Uint8Array(await document.arrayBuffer()), path: `documents/${fileId}.bin` });
+      // 与线上一致：file_path 形如 documents/file_<id>.<扩展名>，扩展名沿用上传时的文件名（没有则用 bin）
+      const name = String(document?.name ?? "");
+      const dot = name.lastIndexOf(".");
+      const ext = dot > 0 && dot < name.length - 1 ? name.slice(dot + 1) : "bin";
+      files.set(fileId, { bytes: new Uint8Array(await document.arrayBuffer()), path: `documents/${fileId}.${ext}` });
       return jsonResponse(200, {
         ok: true,
         result: {
@@ -414,4 +419,34 @@ test("回归：非空文件仍正常发送到 Telegram（单分片 manifest）�
     h.api.calls.map((c) => c.method),
     ["sendDocument", "getFile", "getFile", "download"]
   );
+});
+
+test("下载 URL：file_path 里的 # ? 空格等字符会被百分号编码，路径不被截断", () => {
+  const driver = { botToken: FAKE_BOT_TOKEN };
+  const prefix = `https://api.telegram.org/file/bot${FAKE_BOT_TOKEN}/`;
+
+  // NAS 上传时的占位文件名形如 xxx.~#0，Telegram 的 file_path 会沿用扩展名 "~#0"
+  const url = buildBotFileUrl(driver, "documents/file_1.~#0");
+  assert.equal(url, `${prefix}documents/file_1.~%230`);
+  // 不编码的话，# 之后会被当成 fragment 丢掉
+  const parsed = new URL(url);
+  assert.equal(parsed.hash, "");
+  assert.equal(decodeURIComponent(parsed.pathname.slice(`/file/bot${FAKE_BOT_TOKEN}/`.length)), "documents/file_1.~#0");
+
+  assert.equal(buildBotFileUrl(driver, "documents/a b/c?d.bin"), `${prefix}documents/a%20b/c%3Fd.bin`);
+  // URL 安全字符保持原样，开头的 / 会被去掉
+  assert.equal(buildBotFileUrl(driver, "/documents/file_2.-_~.tar.gz"), `${prefix}documents/file_2.-_~.tar.gz`);
+});
+
+test("以 xxx.~#0 为名上传的内容可以下载（NAS 占位文件名，file_path 含 #）", async (t) => {
+  const h = await setup(t);
+  const subPath = "/video.mp4.~#0";
+  const content = encode("content uploaded under the NAS placeholder name");
+
+  const result = await h.driver.uploadFile(subPath, content, h.ctx(subPath, { contentType: "video/mp4" }));
+  assert.equal(result.success, true);
+
+  const descriptor = await h.driver.downloadFile(subPath, h.ctx(subPath));
+  assert.equal(descriptor.size, content.byteLength);
+  assert.deepEqual([...(await readAll(descriptor))], [...content]);
 });

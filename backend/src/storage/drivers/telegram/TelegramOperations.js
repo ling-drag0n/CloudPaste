@@ -193,7 +193,13 @@ export function buildBotApiUrl(driver, method) {
 
 export function buildBotFileUrl(driver, filePath) {
   const base = driver?.apiBaseUrl || "https://api.telegram.org";
-  const fp = String(filePath || "").replace(/^\/+/, "");
+  // getFile 返回的 file_path 会沿用上传时的文件名扩展名（例如 NAS 上传时的占位文件 xxx.~#0），
+  // 其中的 # ? 等字符必须逐段做百分号编码，否则会被当成 URL 的 fragment / query，下载路径被截断
+  const fp = String(filePath || "")
+    .replace(/^\/+/, "")
+    .split("/")
+    .map((segment) => encodeURIComponent(segment))
+    .join("/");
   return `${base}/file/bot${driver?.botToken}/${fp}`;
 }
 
