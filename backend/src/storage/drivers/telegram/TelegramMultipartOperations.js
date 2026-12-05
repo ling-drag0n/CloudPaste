@@ -226,6 +226,8 @@ export class TelegramMultipartOperations {
       };
     });
 
+    // 没有任何分片 = 0 字节文件：与 uploadFile 的空文件表示保持一致（parts: [] + size: 0）
+    const isEmptyFile = manifestParts.length === 0;
     const manifest = {
       kind: "telegram_manifest_v1",
       storage_type: driver.type,
@@ -252,7 +254,11 @@ export class TelegramMultipartOperations {
       parentId: ensured?.parentId ?? VFS_ROOT_PARENT_ID,
       name: fileName,
       mimeType,
-      size: typeof fileSize === "number" && Number.isFinite(fileSize) ? fileSize : Number(sessionRow.file_size) || null,
+      size: isEmptyFile
+        ? 0
+        : typeof fileSize === "number" && Number.isFinite(fileSize)
+          ? fileSize
+          : Number(sessionRow.file_size) || null,
       storageType: driver.type,
       contentRef: manifest,
     });

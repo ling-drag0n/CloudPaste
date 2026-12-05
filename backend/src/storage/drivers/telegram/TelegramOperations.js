@@ -89,6 +89,14 @@ export function normalizePartList(manifest) {
     .filter((p) => Number.isFinite(p.partNo) && p.partNo > 0 && p.fileId);
 }
 
+/**
+ * 是否为“空文件”manifest（0 字节，没有任何 Telegram 分片消息）
+ * - 只有 parts 为显式空数组才算空文件；parts 缺失/非法仍视为损坏的 manifest
+ */
+export function isEmptyManifest(manifest) {
+  return !!manifest && Array.isArray(manifest.parts) && manifest.parts.length === 0;
+}
+
 // =========================
 // 2) 并发阀门（Semaphore）
 // =========================
@@ -185,7 +193,13 @@ export function buildBotApiUrl(driver, method) {
 
 export function buildBotFileUrl(driver, filePath) {
   const base = driver?.apiBaseUrl || "https://api.telegram.org";
-  const fp = String(filePath || "").replace(/^\/+/, "");
+  // getFile 返回的 file_path 会沿用上传时的文件名扩展名（例如 NAS 上传时的占位文件 xxx.~#0），
+  // 其中的 # ? 等字符必须逐段做百分号编码，否则会被当成 URL 的 fragment / query，下载路径被截断
+  const fp = String(filePath || "")
+    .replace(/^\/+/, "")
+    .split("/")
+    .map((segment) => encodeURIComponent(segment))
+    .join("/");
   return `${base}/file/bot${driver?.botToken}/${fp}`;
 }
 
@@ -574,7 +588,7 @@ async function copyDirectoryTree(driver, repo, { ownerType, ownerId, scopeType, 
       parentId: targetDirId,
       name: row.name,
       mimeType: row.mime_type || null,
-      size: row.size || null,
+      size: row.size ?? null,
       storageType: row.storage_type || driver.type,
       contentRef: safeJsonParse(row.content_ref) || row.content_ref,
     });
@@ -654,7 +668,7 @@ export async function copyItem(driver, sourceSubPath, targetSubPath, ctx = {}) {
     parentId: targetParentId,
     name: targetName,
     mimeType: src.mime_type || null,
-    size: src.size || null,
+    size: src.size ?? null,
     storageType: src.storage_type || driver.type,
     contentRef: safeJsonParse(src.content_ref) || src.content_ref,
   });
