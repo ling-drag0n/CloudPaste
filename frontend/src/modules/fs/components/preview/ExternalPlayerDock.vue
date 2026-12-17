@@ -162,9 +162,11 @@ const externalPlayersConfig = [
   { name: "VLC", icon: "vlc", scheme: "vlc:$durl", platforms: ["Windows", "MacOS", "Linux", "Android", "iOS"] },
   { name: "nPlayer", icon: "nplayer", scheme: "nplayer-$durl", platforms: ["Android", "iOS"] },
   { name: "Infuse", icon: "infuse", scheme: "infuse://x-callback-url/play?url=$durl", platforms: ["MacOS", "iOS"] },
+  { name: "Movento", icon: "movento", scheme: "movento://x-callback-url/play?url=$edurl&filename=$name", platforms: ["MacOS", "iOS"] },
   { name: "Fig Player", icon: "figplayer", scheme: "figplayer://weblink?url=$durl", platforms: ["MacOS"] },
   { name: "MX Player", icon: "mxplayer", scheme: "intent:$durl#Intent;package=com.mxtech.videoplayer.ad;S.title=$name;end", platforms: ["Android"] },
   { name: "MX Player Pro", icon: "mxplayer-pro", scheme: "intent:$durl#Intent;package=com.mxtech.videoplayer.pro;S.title=$name;end", platforms: ["Android"] },
+  { name: "Movento (Android)", icon: "movento", scheme: "intent:$durl#Intent;package=com.apexsolutionslab.movento;type=video/*;S.title=$name;end", platforms: ["Android"] },
 ];
 
 const platformPlayers = computed(() => {
