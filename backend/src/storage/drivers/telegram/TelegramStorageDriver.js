@@ -31,6 +31,7 @@ import {
   resolveUploadDirAndName,
   safeJsonParse,
   sendDocument as telegramSendDocument,
+  sendDocumentStream as telegramSendDocumentStream,
   splitDirAndName,
   stripTrailingSlash,
   toPosixPath,
@@ -799,6 +800,10 @@ export class TelegramStorageDriver extends BaseDriver {
 
   async _sendDocument(blob, { filename, contentType } = {}) {
     return await telegramSendDocument(this, blob, { filename, contentType });
+  }
+
+  async _sendDocumentStream(stream, size, { filename, contentType } = {}) {
+    return await telegramSendDocumentStream(this, stream, size, { filename, contentType });
   }
 
   async _getFileInfoUncached(fileId, options = {}) {

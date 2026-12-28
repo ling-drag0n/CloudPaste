@@ -315,6 +315,75 @@ export async function getFileDownloadUrl(driver, fileId, options = {}) {
 }
 
 /**
+ * 解析 sendDocument 回执 + 可选的上传后大小校验（sendDocument / sendDocumentStream 共用）
+ */
+async function finalizeSendDocument(driver, data, uploadedSize) {
+  const result = data?.result || null;
+  const messageId = result?.message_id ?? null;
+
+  // 回执里“文件字段”可能在不同位置，做兜底提取
+  const photo = Array.isArray(result?.photo) && result.photo.length ? result.photo[result.photo.length - 1] : null;
+  const newChatPhoto = Array.isArray(result?.new_chat_photo) && result.new_chat_photo.length ? result.new_chat_photo[result.new_chat_photo.length - 1] : null;
+  const gamePhoto = Array.isArray(result?.game?.photo) && result.game.photo.length ? result.game.photo[result.game.photo.length - 1] : null;
+  const gameAnimation = result?.game?.animation || null;
+  const fileLike =
+    result?.document ||
+    result?.audio ||
+    result?.voice ||
+    result?.video ||
+    result?.video_note ||
+    result?.animation ||
+    result?.sticker ||
+    photo ||
+    newChatPhoto ||
+    gameAnimation ||
+    gamePhoto ||
+    null;
+
+  const fileId = fileLike?.file_id ?? null;
+  const fileUniqueId = fileLike?.file_unique_id ?? null;
+
+  if (!messageId || !fileId) {
+    const err = new DriverError("TELEGRAM 上传回执缺少 message_id/file_id", {
+      status: ApiStatus.BAD_GATEWAY,
+      code: "DRIVER_ERROR.TELEGRAM_INVALID_RESPONSE",
+      expose: false,
+      details: {
+        response: data,
+        resultKeys: result && typeof result === "object" ? Object.keys(result) : null,
+      },
+    });
+    err.retryable = false;
+    throw err;
+  }
+
+  // 上传后校验：开启后会再调用 getFile 校验大小（更慢但更稳）
+  if (driver.verifyAfterUpload) {
+    try {
+      const info = await getFileInfo(driver, fileId, {});
+      const actualSize = Number(info?.fileSize);
+      if (Number.isFinite(actualSize) && actualSize >= 0 && actualSize !== uploadedSize) {
+        const err = new DriverError("TELEGRAM 上传后校验失败：文件大小不一致", {
+          status: ApiStatus.BAD_GATEWAY,
+          code: "DRIVER_ERROR.TELEGRAM_UPLOAD_VERIFY_FAILED",
+          expose: false,
+          details: { expected: uploadedSize, actual: actualSize },
+        });
+        err.retryable = false;
+        throw err;
+      }
+    } catch (verifyError) {
+      if (verifyError && verifyError.retryable === false) {
+        throw verifyError;
+      }
+      console.warn("[TELEGRAM] 上传后校验失败（已忽略，不影响本次上传结果）：", verifyError?.message || verifyError);
+    }
+  }
+
+  return { messageId, fileId, fileUniqueId };
+}
+
+/**
  * sendDocument（上传一个文件）
  *
  * - 成功一次就会在频道里产生一条消息
@@ -360,72 +429,96 @@ export async function sendDocument(driver, blob, { filename, contentType } = {})
       }
     );
 
-    const result = data.result || null;
-    const messageId = result?.message_id ?? null;
+    void contentType;
+    return await finalizeSendDocument(driver, data, blob.size);
+  } catch (err) {
+    // 兜底：sendDocument 任何失败都不要让上层自动重试
+    if (err && typeof err === "object" && typeof err.retryable !== "boolean") {
+      err.retryable = false;
+    }
+    throw err;
+  }
+}
 
-    // 回执里“文件字段”可能在不同位置，做兜底提取
-    const photo = Array.isArray(result?.photo) && result.photo.length ? result.photo[result.photo.length - 1] : null;
-    const newChatPhoto = Array.isArray(result?.new_chat_photo) && result.new_chat_photo.length ? result.new_chat_photo[result.new_chat_photo.length - 1] : null;
-    const gamePhoto = Array.isArray(result?.game?.photo) && result.game.photo.length ? result.game.photo[result.game.photo.length - 1] : null;
-    const gameAnimation = result?.game?.animation || null;
-    const fileLike =
-      result?.document ||
-      result?.audio ||
-      result?.voice ||
-      result?.video ||
-      result?.video_note ||
-      result?.animation ||
-      result?.sticker ||
-      photo ||
-      newChatPhoto ||
-      gameAnimation ||
-      gamePhoto ||
-      null;
+/**
+ * sendDocument 的流式版本（用于 multipart upload-chunk 转发）。
+ *
+ * 背景：Cloudflare Worker 内存上限 128MB，且 Telegram Bot API 只接受 multipart/form-data。
+ * 旧实现先用 _toBlob 把整个分片读进内存再塞进 FormData，实际产生多份 15MB 副本，
+ * 并发/GC 不及时就会 exceededMemory / exceededCpu（CF 1102）。
+ *
+ * 这里手动拼 multipart 边界，文件体用 ReadableStream 直接透传给 Telegram，
+ * 全程不持有整个分片副本，内存占用与分片大小解耦。
+ *
+ * 注意：请求体只能消费一次，因此不像 sendDocument 那样对 429 做重试（调用方按分片重试即可）。
+ */
+export async function sendDocumentStream(driver, stream, size, { filename, contentType } = {}) {
+  const url = buildBotApiUrl(driver, "sendDocument");
+  const safeFilename = (filename && String(filename).trim() ? String(filename).trim() : "file.bin").replace(/[\r\n"]/g, "_");
+  const boundary = `----CloudPasteBoundary${crypto.randomUUID().replace(/-/g, "")}`;
+  const encoder = new TextEncoder();
+  const head = encoder.encode(
+    `--${boundary}\r\nContent-Disposition: form-data; name="chat_id"\r\n\r\n${driver.targetChatId}\r\n` +
+      `--${boundary}\r\nContent-Disposition: form-data; name="disable_content_type_detection"\r\n\r\ntrue\r\n` +
+      `--${boundary}\r\nContent-Disposition: form-data; name="document"; filename="${safeFilename}"\r\n` +
+      `Content-Type: ${contentType || "application/octet-stream"}\r\n\r\n`
+  );
+  const tail = encoder.encode(`\r\n--${boundary}--\r\n`);
+  const totalSize = head.byteLength + Number(size || 0) + tail.byteLength;
 
-    const fileId = fileLike?.file_id ?? null;
-    const fileUniqueId = fileLike?.file_unique_id ?? null;
+  const reader = stream.getReader();
+  let tailSent = false;
+  const body = new ReadableStream({
+    start(controller) {
+      controller.enqueue(head);
+    },
+    async pull(controller) {
+      const { done, value } = await reader.read();
+      if (done) {
+        if (!tailSent) {
+          tailSent = true;
+          controller.enqueue(tail);
+        }
+        controller.close();
+        return;
+      }
+      controller.enqueue(value);
+    },
+    cancel(reason) {
+      try {
+        reader.cancel(reason);
+      } catch {}
+    },
+  });
 
-    if (!messageId || !fileId) {
-      const err = new DriverError("TELEGRAM 上传回执缺少 message_id/file_id", {
-        status: ApiStatus.BAD_GATEWAY,
-        code: "DRIVER_ERROR.TELEGRAM_INVALID_RESPONSE",
-        expose: false,
-        details: {
-          response: data,
-          resultKeys: result && typeof result === "object" ? Object.keys(result) : null,
+  try {
+    const { resp, data } = await withTelegramConcurrency(driver, async () => {
+      const r = await fetch(url, {
+        method: "POST",
+        headers: {
+          "Content-Type": `multipart/form-data; boundary=${boundary}`,
+          "Content-Length": String(totalSize),
         },
+        body,
+        duplex: "half",
+      });
+      const d = await r.json().catch(() => null);
+      return { resp: r, data: d };
+    });
+
+    if (!(resp.ok && data?.ok)) {
+      const err = new DriverError("TELEGRAM 上传失败（sendDocument）", {
+        status: ApiStatus.BAD_GATEWAY,
+        code: "DRIVER_ERROR.TELEGRAM_SEND_DOCUMENT_FAILED",
+        expose: false,
+        details: { status: resp?.status ?? null, response: data ?? null },
       });
       err.retryable = false;
       throw err;
     }
 
-    // 上传后校验：开启后会再调用 getFile 校验大小（更慢但更稳）
-    if (driver.verifyAfterUpload) {
-      try {
-        const info = await getFileInfo(driver, fileId, {});
-        const actualSize = Number(info?.fileSize);
-        if (Number.isFinite(actualSize) && actualSize >= 0 && actualSize !== blob.size) {
-          const err = new DriverError("TELEGRAM 上传后校验失败：文件大小不一致", {
-            status: ApiStatus.BAD_GATEWAY,
-            code: "DRIVER_ERROR.TELEGRAM_UPLOAD_VERIFY_FAILED",
-            expose: false,
-            details: { expected: blob.size, actual: actualSize },
-          });
-          err.retryable = false;
-          throw err;
-        }
-      } catch (verifyError) {
-        if (verifyError && verifyError.retryable === false) {
-          throw verifyError;
-        }
-        console.warn("[TELEGRAM] 上传后校验失败（已忽略，不影响本次上传结果）：", verifyError?.message || verifyError);
-      }
-    }
-
-    void contentType;
-    return { messageId, fileId, fileUniqueId };
+    return await finalizeSendDocument(driver, data, Number(size || 0));
   } catch (err) {
-    // 兜底：sendDocument 任何失败都不要让上层自动重试
     if (err && typeof err === "object" && typeof err.retryable !== "boolean") {
       err.retryable = false;
     }
