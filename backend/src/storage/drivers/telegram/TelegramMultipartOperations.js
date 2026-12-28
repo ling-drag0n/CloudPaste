@@ -544,16 +544,25 @@ export class TelegramMultipartOperations {
     }
 
     const chunkName = `${sessionRow?.file_name || "upload.bin"}.part${partNo}`;
-    const blob = await driver._toBlob(body, { contentType: "application/octet-stream", filename: chunkName });
+    let uploadedSize = size;
+    let sendRes;
 
     try {
-      // 上传这一片到 Telegram
-      const sendRes = await driver._sendDocument(blob, { filename: chunkName, contentType: "application/octet-stream" });
+      // 上传这一片到 Telegram：
+      // 优先把请求体 ReadableStream 直接流式转发（不把整个分片读进内存，避免 Worker 128MB 内存上限 / 1102）；
+      // 兼容旧调用（非流式 body / 老驱动）时再退回到 Blob 路径。
+      if (body && typeof body.getReader === "function" && typeof driver._sendDocumentStream === "function") {
+        sendRes = await driver._sendDocumentStream(body, size, { filename: chunkName, contentType: "application/octet-stream" });
+      } else {
+        const blob = await driver._toBlob(body, { contentType: "application/octet-stream", filename: chunkName });
+        uploadedSize = blob.size || size;
+        sendRes = await driver._sendDocument(blob, { filename: chunkName, contentType: "application/octet-stream" });
+      }
 
       await partsRepo.upsertPart({
         uploadId: sessionRow.id,
         partNo,
-        size: blob.size || size,
+        size: uploadedSize,
         storageType: driver.type,
         providerPartId: sendRes.fileId,
         providerMeta: {
@@ -575,7 +584,7 @@ export class TelegramMultipartOperations {
       await partsRepo.upsertPart({
         uploadId: sessionRow.id,
         partNo,
-        size: blob.size || size,
+        size: uploadedSize,
         storageType: driver.type,
         providerPartId: null,
         providerMeta: {
